@@ -487,6 +487,7 @@ def admin_recipients():
 
         <h2>APPWATCH MONITOR</h2>
         <p class="muted">LINE Recipient Manager</p>
+        <p><a href="{{ url_for('admin_training_users') }}" style="color:#93c5fd;">จัดการ LINE ของ Training Assistant</a></p>
 
         {% if notice %}
             <p class="notice">{{ notice }}</p>
@@ -780,6 +781,127 @@ def admin_logout():
 
     return redirect(url_for("admin_login"))
 
+# =====================================
+# TRAINING ASSISTANT USER MANAGER
+# =====================================
+
+@app.route("/admin/training-users", methods=["GET"])
+@admin_required
+def admin_training_users():
+    try:
+        pairings = load_training_pairings()
+    except Exception:
+        app.logger.exception("Cannot load Training users")
+        return "Cannot load Training user data", 500
+
+    users = pairings.get("users", {})
+    notification_enabled = pairings.get("notification_enabled", {})
+    rows = []
+
+    for client_id, line_user_id in users.items():
+        if not isinstance(line_user_id, str) or not re.fullmatch(
+            r"U[0-9a-fA-F]{32}", line_user_id
+        ):
+            continue
+        rows.append({
+            "client_id": client_id,
+            "line_user_id": line_user_id,
+            "enabled": notification_enabled.get(client_id, True) is not False
+        })
+
+    notices = {
+        "enabled": "เปิดรับแจ้งเตือนให้ผู้ใช้งานแล้ว",
+        "disabled": "ปิดรับแจ้งเตือนให้ผู้ใช้งานแล้ว",
+        "error": "ไม่สามารถบันทึกสถานะได้ กรุณาลองใหม่"
+    }
+
+    return render_template_string("""
+    <!DOCTYPE html>
+    <html lang="th">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Training Assistant Users</title>
+        <style>
+            body { font-family: Arial, sans-serif; background:#101827; color:white; padding:20px; margin:0; }
+            .container { max-width:700px; margin:30px auto; }
+            .card { background:#1e293b; padding:22px; border-radius:14px; margin-bottom:16px; }
+            .user { background:#0f172a; padding:15px; border-radius:9px; margin-top:12px; overflow-wrap:anywhere; }
+            .muted { color:#94a3b8; font-size:13px; }
+            .notice { color:#86efac; }
+            button { border:0; border-radius:8px; padding:10px 15px; color:white; cursor:pointer; margin-top:10px; }
+            .on { background:#b45309; }
+            .off { background:#15803d; }
+            a { color:#93c5fd; }
+            .status-on { color:#86efac; }
+            .status-off { color:#fca5a5; }
+        </style>
+    </head>
+    <body>
+      <div class="container">
+        <h2>TRAINING ASSISTANT</h2>
+        <p class="muted">จัดการการรับแจ้งเตือน LINE รายบุคคล</p>
+        {% if notice %}<p class="notice">{{ notice }}</p>{% endif %}
+        <div class="card">
+          <h3>ผู้ใช้งานที่ผูก LINE แล้ว ({{ rows|length }})</h3>
+          {% for row in rows %}
+            <div class="user">
+              <div class="muted">LINE User ID</div>
+              <div>{{ row.line_user_id }}</div>
+              <p>สถานะ: {% if row.enabled %}<strong class="status-on">เปิดรับแจ้งเตือน</strong>{% else %}<strong class="status-off">ปิดรับแจ้งเตือน</strong>{% endif %}</p>
+              <form method="POST" action="{{ url_for('admin_training_user_toggle') }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="client_id" value="{{ row.client_id }}">
+                <input type="hidden" name="enabled" value="{{ '0' if row.enabled else '1' }}">
+                {% if row.enabled %}
+                  <button class="on" type="submit">ปิดรับแจ้งเตือน</button>
+                {% else %}
+                  <button class="off" type="submit">เปิดรับแจ้งเตือน</button>
+                {% endif %}
+              </form>
+            </div>
+          {% else %}
+            <p class="muted">ยังไม่มีผู้ใช้งานที่ผูก LINE</p>
+          {% endfor %}
+        </div>
+        <p><a href="{{ url_for('admin_recipients') }}">กลับไปหน้า AppWatch Recipient Manager</a></p>
+      </div>
+    </body>
+    </html>
+    """, rows=rows, notice=notices.get(request.args.get("status", "")),
+       csrf_token=get_admin_csrf_token())
+
+
+@app.route("/admin/training-users/toggle", methods=["POST"])
+@admin_required
+def admin_training_user_toggle():
+    if not check_admin_csrf():
+        return "Invalid CSRF token", 403
+
+    client_id = request.form.get("client_id", "").strip()
+    enabled_value = request.form.get("enabled", "")
+    if not valid_training_client_id(client_id) or enabled_value not in ("0", "1"):
+        return "Invalid request", 400
+
+    try:
+        pairings = load_training_pairings()
+        if client_id not in pairings.get("users", {}):
+            return redirect(url_for("admin_training_users", status="error"))
+
+        pairings.setdefault("notification_enabled", {})[client_id] = (
+            enabled_value == "1"
+        )
+        save_training_pairings(pairings)
+
+        return redirect(url_for(
+            "admin_training_users",
+            status="enabled" if enabled_value == "1" else "disabled"
+        ))
+    except Exception:
+        app.logger.exception("Training notification setting update failed")
+        return redirect(url_for("admin_training_users", status="error"))
+
+
 def create_worker_image_url(key):
     if not APPWATCH_IMAGE_TOKEN or not APPWATCH_IMAGE_WORKER_URL:
        raise ValueError("AppWatch image Worker configuration missing")
@@ -827,13 +949,26 @@ def load_training_pairings():
             raise ValueError("Invalid Training pairing data")
         pending = data.get("pending", {})
         users = data.get("users", {})
-        if not isinstance(pending, dict) or not isinstance(users, dict):
+        notification_enabled = data.get("notification_enabled", {})
+        if (
+            not isinstance(pending, dict)
+            or not isinstance(users, dict)
+            or not isinstance(notification_enabled, dict)
+        ):
             raise ValueError("Invalid Training pairing structure")
-        return {"pending": pending, "users": users}
+        return {
+            "pending": pending,
+            "users": users,
+            "notification_enabled": notification_enabled
+        }
     except ClientError as error:
         error_code = error.response.get("Error", {}).get("Code")
         if error_code in ("NoSuchKey", "404", "NotFound"):
-            return {"pending": {}, "users": {}}
+            return {
+                "pending": {},
+                "users": {},
+                "notification_enabled": {}
+            }
         raise
 
 
@@ -844,6 +979,7 @@ def save_training_pairings(data):
     payload = {
         "pending": data.get("pending", {}),
         "users": data.get("users", {}),
+        "notification_enabled": data.get("notification_enabled", {}),
         "updated_at": datetime.now(timezone.utc).isoformat()
     }
     r2.put_object(
@@ -967,6 +1103,10 @@ def training_notify():
             r"U[0-9a-fA-F]{32}", line_user_id
         ):
             return {"error": "LINE account is not paired"}, 409
+
+        # Admin can pause notifications for an individual Training user.
+        if pairings.get("notification_enabled", {}).get(client_id, True) is False:
+            return {"success": True, "sent": False, "disabled": True}, 200
 
         line_bot_api.push_message(
             line_user_id,
@@ -1309,6 +1449,9 @@ def handle_message(event):
                 return
 
             pairings["users"][client_id] = user_id
+            pairings.setdefault("notification_enabled", {}).setdefault(
+                client_id, True
+            )
             save_training_pairings(pairings)
             line_bot_api.reply_message(
                 event.reply_token,

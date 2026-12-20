@@ -67,6 +67,14 @@ LINE_USER_ID = os.getenv("LINE_USER_ID")
 APPWATCH_IMAGE_TOKEN = os.getenv("APPWATCH_IMAGE_TOKEN")
 APPWATCH_IMAGE_WORKER_URL = os.getenv("APPWATCH_IMAGE_WORKER_URL")
 
+# =====================================
+# TRAINING ASSISTANT LINE PAIRING CONFIG
+# =====================================
+# Training mappings are stored separately from AppWatch recipients.
+TRAINING_API_TOKEN = os.getenv("TRAINING_API_TOKEN", "").strip()
+TRAINING_PAIRINGS_R2_KEY = "config/training_pairings.json"
+TRAINING_PAIR_CODE_TTL_SECONDS = 600
+
 r2 = None
 
 if all([
@@ -794,6 +802,182 @@ def create_worker_image_url(key):
 
     return f"{APPWATCH_IMAGE_WORKER_URL}?{params}"
 
+# =====================================
+# TRAINING ASSISTANT PAIRING + NOTIFY API
+# =====================================
+
+def training_api_authorized():
+    if not TRAINING_API_TOKEN:
+        return False
+    auth = request.headers.get("Authorization", "")
+    return hmac.compare_digest(auth, f"Bearer {TRAINING_API_TOKEN}")
+
+
+def load_training_pairings():
+    """Read Training mappings from a dedicated R2 object."""
+    if r2 is None:
+        raise RuntimeError("Cloudflare R2 is not configured")
+    try:
+        response = r2.get_object(
+            Bucket=R2_BUCKET_NAME,
+            Key=TRAINING_PAIRINGS_R2_KEY
+        )
+        data = json.loads(response["Body"].read().decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Invalid Training pairing data")
+        pending = data.get("pending", {})
+        users = data.get("users", {})
+        if not isinstance(pending, dict) or not isinstance(users, dict):
+            raise ValueError("Invalid Training pairing structure")
+        return {"pending": pending, "users": users}
+    except ClientError as error:
+        error_code = error.response.get("Error", {}).get("Code")
+        if error_code in ("NoSuchKey", "404", "NotFound"):
+            return {"pending": {}, "users": {}}
+        raise
+
+
+def save_training_pairings(data):
+    """Write Training mappings to a dedicated R2 object."""
+    if r2 is None:
+        raise RuntimeError("Cloudflare R2 is not configured")
+    payload = {
+        "pending": data.get("pending", {}),
+        "users": data.get("users", {}),
+        "updated_at": datetime.now(timezone.utc).isoformat()
+    }
+    r2.put_object(
+        Bucket=R2_BUCKET_NAME,
+        Key=TRAINING_PAIRINGS_R2_KEY,
+        Body=json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
+        ContentType="application/json"
+    )
+
+
+def valid_training_client_id(client_id):
+    return isinstance(client_id, str) and bool(
+        re.fullmatch(r"[A-Za-z0-9_-]{16,80}", client_id)
+    )
+
+
+def clean_expired_training_codes(data):
+    now = datetime.now(timezone.utc)
+    for code, item in list(data["pending"].items()):
+        try:
+            expires_at = datetime.fromisoformat(
+                str(item.get("expires_at", "")).replace("Z", "+00:00")
+            )
+            if expires_at <= now:
+                data["pending"].pop(code, None)
+        except (TypeError, ValueError, AttributeError):
+            data["pending"].pop(code, None)
+
+
+@app.route("/training/pairing/create", methods=["POST"])
+def training_pairing_create():
+    if not training_api_authorized():
+        return {"error": "Unauthorized"}, 401
+    if r2 is None:
+        return {"error": "R2 configuration missing"}, 500
+
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return {"error": "Invalid JSON"}, 400
+    client_id = body.get("client_id")
+    if not valid_training_client_id(client_id):
+        return {"error": "Invalid client_id"}, 400
+
+    try:
+        pairings = load_training_pairings()
+        clean_expired_training_codes(pairings)
+
+        # Keep only one pending code per local installation.
+        for old_code, item in list(pairings["pending"].items()):
+            if item.get("client_id") == client_id:
+                pairings["pending"].pop(old_code, None)
+
+        code = f"{secrets.randbelow(1000000):06d}"
+        while code in pairings["pending"]:
+            code = f"{secrets.randbelow(1000000):06d}"
+
+        expires_at = datetime.now(timezone.utc) + timedelta(
+            seconds=TRAINING_PAIR_CODE_TTL_SECONDS
+        )
+        pairings["pending"][code] = {
+            "client_id": client_id,
+            "expires_at": expires_at.isoformat()
+        }
+        save_training_pairings(pairings)
+
+        return {
+            "success": True,
+            "client_id": client_id,
+            "pairing_code": code,
+            "expires_in_seconds": TRAINING_PAIR_CODE_TTL_SECONDS,
+            "expires_at": expires_at.isoformat()
+        }, 200
+    except Exception:
+        app.logger.exception("Training pairing code creation failed")
+        return {"error": "Could not create pairing code"}, 500
+
+
+@app.route("/training/pairing/status", methods=["GET"])
+def training_pairing_status():
+    if not training_api_authorized():
+        return {"error": "Unauthorized"}, 401
+    client_id = request.args.get("client_id", "").strip()
+    if not valid_training_client_id(client_id):
+        return {"error": "Invalid client_id"}, 400
+
+    try:
+        pairings = load_training_pairings()
+        clean_expired_training_codes(pairings)
+        save_training_pairings(pairings)
+        line_user_id = pairings["users"].get(client_id)
+        linked = isinstance(line_user_id, str) and bool(
+            re.fullmatch(r"U[0-9a-fA-F]{32}", line_user_id)
+        )
+        return {"success": True, "linked": linked, "client_id": client_id}, 200
+    except Exception:
+        app.logger.exception("Training pairing status check failed")
+        return {"error": "Could not check pairing status"}, 500
+
+
+@app.route("/training/notify", methods=["POST"])
+def training_notify():
+    if not training_api_authorized():
+        return {"error": "Unauthorized"}, 401
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return {"error": "Invalid JSON"}, 400
+
+    client_id = body.get("client_id")
+    message = body.get("message")
+    if not valid_training_client_id(client_id):
+        return {"error": "Invalid client_id"}, 400
+    if not isinstance(message, str) or not message.strip():
+        return {"error": "Message is required"}, 400
+    if len(message) > 5000:
+        return {"error": "Message too long"}, 400
+
+    try:
+        pairings = load_training_pairings()
+        line_user_id = pairings["users"].get(client_id)
+        if not isinstance(line_user_id, str) or not re.fullmatch(
+            r"U[0-9a-fA-F]{32}", line_user_id
+        ):
+            return {"error": "LINE account is not paired"}, 409
+
+        line_bot_api.push_message(
+            line_user_id,
+            [TextSendMessage(text=message.strip())]
+        )
+        return {"success": True, "sent": True}, 200
+    except Exception:
+        app.logger.exception("Training LINE notification failed")
+        return {"error": "LINE notification failed"}, 502
+
+
 @app.route("/callback", methods=["POST"])
 def callback():
     signature = request.headers.get("X-Line-Signature")
@@ -1081,10 +1265,65 @@ def handle_message(event):
     if group_id:
         print("LINE GROUP ID:", group_id, flush=True)
 
-    text = event.message.text.strip().lower()
+    raw_text = event.message.text.strip()
+    text = raw_text.lower()
     if not text:
         return
 
+    # Pairing is allowed only in a private 1:1 LINE chat.
+    pair_match = re.fullmatch(r"(?:ผูกบัญชี|ผูก)\s+(\d{6})", raw_text)
+    if pair_match:
+        source_type = getattr(event.source, "type", None)
+        if source_type != "user" or not user_id or not re.fullmatch(
+            r"U[0-9a-fA-F]{32}", user_id
+        ):
+            line_bot_api.reply_message(
+                event.reply_token,
+                TextSendMessage(text="กรุณาส่งรหัสผูกบัญชีในแชตส่วนตัวกับ LINE Bot เท่านั้น")
+            )
+            return
+
+        code = pair_match.group(1)
+        try:
+            pairings = load_training_pairings()
+            clean_expired_training_codes(pairings)
+            pairing = pairings["pending"].pop(code, None)
+
+            if not pairing:
+                save_training_pairings(pairings)
+                line_bot_api.reply_message(
+                    event.reply_token,
+                    TextSendMessage(
+                        text="รหัสไม่ถูกต้องหรือหมดอายุแล้ว กรุณาสร้างรหัสใหม่จาก Training Assistant"
+                    )
+                )
+                return
+
+            client_id = pairing.get("client_id")
+            if not valid_training_client_id(client_id):
+                save_training_pairings(pairings)
+                line_bot_api.reply_message(
+                    event.reply_token,
+                    TextSendMessage(text="ไม่สามารถผูกบัญชีได้ กรุณาสร้างรหัสใหม่")
+                )
+                return
+
+            pairings["users"][client_id] = user_id
+            save_training_pairings(pairings)
+            line_bot_api.reply_message(
+                event.reply_token,
+                TextSendMessage(
+                    text="เชื่อมต่อ Training Assistant สำเร็จแล้วครับ\nคุณจะได้รับการแจ้งเตือนการอบรมผ่าน LINE ส่วนตัวนี้"
+                )
+            )
+            app.logger.info("Training account paired: client_id=%s", client_id)
+        except Exception:
+            app.logger.exception("Training LINE pairing failed")
+            line_bot_api.reply_message(
+                event.reply_token,
+                TextSendMessage(text="ระบบผูกบัญชีขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้ง")
+            )
+        return
 
     commands = (
         "รายงานkiosk", "ยอด", "รายงาน",
@@ -1110,7 +1349,8 @@ def handle_message(event):
                 "บัตรครึ่งใบ / บัตร\n"
                 "wifi / ci\n"
                 "เบอร์\n"
-                "ภาษี / vat"
+                "ภาษี / vat\\n"
+                "ผูกบัญชี 123456 (เชื่อม Training Assistant)"
             )
         ))
 
